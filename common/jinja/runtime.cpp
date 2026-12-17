@@ -645,7 +645,14 @@ value for_statement::execute_impl(context & ctx) const {
             target.set_val(cached_val<value_string>(target, loop_id->key), current);
             return;
         }
+        // A filter or an earlier iteration can mutate a list before it is unpacked.
+        if (!is_val<value_array>(current)) {
+            throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
+        }
         const auto & c_arr = current->as_array();
+        if (loop_tuple->val.size() != c_arr.size()) {
+            throw std::runtime_error(std::string("Too ") + (loop_tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
+        }
         for (size_t j = 0; j < loop_tuple->val.size(); ++j) {
             const auto * elem_id = cast_stmt<identifier>(loop_tuple->val[j]);
             if (!elem_id) {
@@ -656,28 +663,12 @@ value for_statement::execute_impl(context & ctx) const {
     };
 
     value_list filtered_storage;
-    if (loop_tuple || has_filter) {
-        if (has_filter) {
-            filtered_storage.reserve(items.size());
-        }
-        for (size_t i = 0; i < items.size(); ++i) {
-            const value & current = items[i];
-            if (loop_tuple) {
-                if (!is_val<value_array>(current)) {
-                    throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
-                }
-                const auto & c_arr = current->as_array();
-                if (loop_tuple->val.size() != c_arr.size()) {
-                    throw std::runtime_error(std::string("Too ") + (loop_tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
-                }
-            }
-            if (has_filter) {
-                context loop_scope(scope);
-                bind_item(loop_scope, current);
-                value test_val = test_expr->execute(loop_scope);
-                if (!test_val->as_bool()) {
-                    continue;
-                }
+    if (has_filter) {
+        filtered_storage.reserve(items.size());
+        for (const auto & current : items) {
+            context loop_scope(scope);
+            bind_item(loop_scope, current);
+            if (test_expr->execute(loop_scope)->as_bool()) {
                 filtered_storage.push_back(current);
             }
         }

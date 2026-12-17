@@ -40,6 +40,10 @@ void test_limits() {
     context ctx;
     require(evaluate(normalized, ctx)->val_str.equals("a\nb\nc"), "newline normalization");
 
+    const auto time = compile("{{ strftime_now('%Y') }}");
+    ctx.current_time = 1593561600; // July 2020 in every time zone.
+    require(evaluate(time, ctx)->val_str.equals("2020"), "local time conversion");
+
     const auto many = compile("{{ range(10000) | length }}");
     const auto large = compile("{{ 'x' * 10000 }}");
     const auto ok = compile("{{ 2 + 3 }}");
@@ -71,6 +75,16 @@ void test_containers() {
     const auto sorted = compile("{% set d = obj|dictsort %}{{ d.k0 }} {{ d.k31 }}");
     require(evaluate(sorted, ctx)->val_str.equals("0 31"), "indexed dictsort lookup");
     require(dict->as_ordered_object().front().second->as_int() == 31, "dictsort changed original");
+
+    const auto mutate = compile("{% set pair = [1,2] %}{% for a,b in [pair,pair] %}"
+                                "{% set _ = pair.pop() %}{% endfor %}");
+    try {
+        evaluate(mutate, ctx);
+        throw std::runtime_error("unpacked changed list");
+    } catch (const std::exception & e) {
+        require(std::string_view(e.what()).find("Too few items to unpack") != std::string_view::npos,
+                "missing unpack error");
+    }
 
     render_budget scope(1000);
     value tree = mk_val<value_array>();

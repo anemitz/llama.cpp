@@ -467,7 +467,12 @@ const func_builtins & global_builtins() {
             // TODO: make sure this is the same behavior as Python's strftime
             char buf[100];
             std::tm local{};
-            if (localtime_r(&args.ctx.current_time, &local) && std::strftime(buf, sizeof(buf), format.c_str(), &local)) {
+#ifdef _WIN32
+            const bool valid = localtime_s(&local, &args.ctx.current_time) == 0;
+#else
+            const bool valid = localtime_r(&args.ctx.current_time, &local) != nullptr;
+#endif
+            if (valid && std::strftime(buf, sizeof(buf), format.c_str(), &local)) {
                 return mk_val<value_string>(std::string(buf));
             } else {
                 throw raised_exception("strftime_now: failed to format time");
