@@ -44,6 +44,18 @@ void test_limits() {
     ctx.current_time = 1593561600; // July 2020 in every time zone.
     require(evaluate(time, ctx)->val_str.equals("2020"), "local time conversion");
 
+    const auto array_scan = compile("{{ 1 in items }}");
+    const auto string_scan = compile("{{ 'z' in text }}");
+    ctx.set_val("items", mk_val<value_array>(std::vector<value>(2048, mk_val<value_int>(0))));
+    ctx.set_val("text", mk_val<value_string>(std::string(65536, 'x')));
+    for (const auto * scan : {&array_scan, &string_scan}) {
+        require(evaluate(*scan, ctx)->val_str.equals("False"), "unexpected membership result");
+        expect_failure<budget_exceeded>([&] {
+            render_budget scope(200);
+            evaluate(*scan, ctx);
+        });
+    }
+
     const auto many = compile("{{ range(10000) | length }}");
     const auto large = compile("{{ 'x' * 10000 }}");
     const auto ok = compile("{{ 2 + 3 }}");

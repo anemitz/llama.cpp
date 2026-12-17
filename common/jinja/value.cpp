@@ -593,6 +593,7 @@ const func_builtins & global_builtins() {
             }
             if (is_val<value_array>(haystack)) {
                 for (const auto & item : haystack->as_array()) {
+                    render_budget::work();
                     if (*needle == *item) {
                         return mk_val<value_bool>(true);
                     }
@@ -605,6 +606,8 @@ const func_builtins & global_builtins() {
                 }
                 const auto & hs = cast_val<value_string>(haystack)->val_str;
                 const auto & ns = cast_val<value_string>(needle)->val_str;
+                render_budget::work(1 + hs.length() / 64);
+                render_budget::work(1 + ns.length() / 64);
                 if (hs.parts.size() <= 1 && ns.parts.size() <= 1) {
                     const std::string_view hv = hs.parts.empty() ? std::string_view() : std::string_view(hs.parts[0].val);
                     const std::string_view nv = ns.parts.empty() ? std::string_view() : std::string_view(ns.parts[0].val);
