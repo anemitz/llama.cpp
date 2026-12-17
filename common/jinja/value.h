@@ -636,15 +636,19 @@ struct value_object_t : public value_t {
         }
     }
     void insert(std::string_view key, const value & val) {
-        if (!key_index) {
-            const size_t idx = find_string_index(key);
-            if (idx < val_obj.size()) {
-                render_budget::work();
-                val_obj[idx].second = val;
-                return;
-            }
+        if (key_index || val_obj.size() == index_threshold) {
+            insert(mk_val<value_string>(key), val);
+            return;
         }
-        insert(mk_val<value_string>(key), val);
+        // A small object can add a new string key after a single lookup.
+        render_budget::work();
+        const size_t idx = find_string_index(key);
+        if (idx < val_obj.size()) {
+            val_obj[idx].second = val;
+        } else {
+            render_budget::bytes(sizeof(object_entries::value_type));
+            val_obj.emplace_back(mk_val<value_string>(key), val);
+        }
     }
     virtual std::string type() const override { return "Object"; }
     virtual bool is_immutable() const override { return false; }
