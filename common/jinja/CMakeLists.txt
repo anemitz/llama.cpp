@@ -14,7 +14,7 @@ set_target_properties(llama-jinja PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(llama-jinja PRIVATE .. PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
 
 # Keep the jinja/ prefix without exposing the rest of common/ to consumers.
-foreach(header lexer parser runtime string utils value)
+foreach(header lexer parser render runtime string utils value)
     configure_file("${header}.h" "include/jinja/${header}.h" COPYONLY)
 endforeach()
 
