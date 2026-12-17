@@ -294,7 +294,7 @@ set_target_properties(llama
 install(TARGETS llama LIBRARY PUBLIC_HEADER)
 
 if (LLAMA_BUILD_COMMON)
-    install(TARGETS llama-common LIBRARY)
+    install(TARGETS llama-common llama-jinja LIBRARY)
 endif()
 
 configure_package_config_file(

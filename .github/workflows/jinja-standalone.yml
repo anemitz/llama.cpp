@@ -1,0 +1,31 @@
+name: Standalone Jinja
+
+on:
+  push:
+    paths:
+      - 'common/jinja/**'
+      - 'common/unicode.*'
+      - '.github/workflows/jinja-standalone.yml'
+  pull_request:
+    paths:
+      - 'common/jinja/**'
+      - 'common/unicode.*'
+      - '.github/workflows/jinja-standalone.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  standalone:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cmake -S common/jinja -B build-jinja -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build-jinja --config Release --parallel 4
+      - run: ctest --test-dir build-jinja -C Release --output-on-failure --no-tests=error

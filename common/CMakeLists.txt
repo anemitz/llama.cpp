@@ -51,6 +51,8 @@ endif()
 # llama-common
 #
 
+add_subdirectory(jinja)
+
 set(TARGET llama-common)
 
 include(parsers/sources.cmake)
@@ -115,19 +117,7 @@ add_library(${TARGET}
     subproc.h
     trie.cpp
     trie.h
-    unicode.cpp
-    unicode.h
     jinja/json.cpp
-    jinja/lexer.cpp
-    jinja/lexer.h
-    jinja/parser.cpp
-    jinja/parser.h
-    jinja/runtime.cpp
-    jinja/runtime.h
-    jinja/value.cpp
-    jinja/value.h
-    jinja/string.cpp
-    jinja/string.h
     jinja/caps.cpp
     jinja/caps.h
     )
@@ -154,7 +144,7 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC  llama-common-base)
-target_link_libraries(${TARGET} PRIVATE cpp-httplib)
+target_link_libraries(${TARGET} PRIVATE cpp-httplib llama-jinja)
 
 if (LLAMA_LLGUIDANCE)
     include(ExternalProject)
