@@ -1,14 +1,64 @@
 #pragma once
 
+#include "render.h"
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <string>
 #include <sstream>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 
 #define JINJA_RECURSIVE_LIMIT 128
 
 namespace jinja {
+
+// Limit nested value operations independently of template macro depth.
+class recursion_scope {
+    inline static thread_local size_t depth = 0;
+public:
+    recursion_scope() {
+        if (depth >= JINJA_RECURSIVE_LIMIT) throw budget_exceeded();
+        ++depth;
+    }
+    ~recursion_scope() { --depth; }
+    recursion_scope(const recursion_scope &) = delete;
+};
+
+// Charge writes before growing the backing string, including large custom separators.
+class budget_stream : public std::ostream {
+    struct buffer : public std::streambuf {
+        render_string value;
+        std::streamsize xsputn(const char * p, std::streamsize n) override {
+            render_budget::bytes(static_cast<size_t>(n));
+            value.append(p, static_cast<size_t>(n));
+            return n;
+        }
+        int_type overflow(int_type c) override {
+            if (!traits_type::eq_int_type(c, traits_type::eof())) {
+                render_budget::bytes(1);
+                value.push_back(traits_type::to_char_type(c));
+            }
+            return traits_type::not_eof(c);
+        }
+    } data;
+public:
+    budget_stream() : std::ostream(nullptr) {
+        rdbuf(&data);
+        exceptions(std::ios::badbit | std::ios::failbit);
+    }
+    const render_string & str() const { return data.value; }
+    render_string take() { return std::move(data.value); }
+};
+
+inline std::pair<int64_t, int64_t> slice_bounds(int64_t n, int64_t start, int64_t stop, int64_t step) {
+    if (!step) throw std::invalid_argument("slice step cannot be zero");
+    const int64_t lo = step > 0 ? 0 : -1, hi = step > 0 ? n : n - 1;
+    auto bound = [&](int64_t v) { return std::clamp(v < 0 ? v + n : v, lo, hi); };
+    return {bound(start), bound(stop)};
+}
 
 static void string_replace_all(std::string & s, const std::string & search, const std::string & replace) {
     if (search.empty()) {

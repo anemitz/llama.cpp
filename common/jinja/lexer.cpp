@@ -31,33 +31,26 @@ static void string_rstrip(std::string & s, const char * chars) {
     }
 }
 
-lexer_result lexer::tokenize(const std::string & source) {
+lexer_result lexer::tokenize(const std::string & source, size_t max_tokens) {
     std::vector<token> tokens;
 
-    // NOTE: do NOT transform the source string (i.e. preprocessing), as we need to keep
-    //       the original character positions for error reporting etc.
-    std::string src = source;
+    auto emit = [&](token item) {
+        if (tokens.size() == max_tokens) throw budget_exceeded();
+        tokens.push_back(std::move(item));
+    };
 
-    if (source.empty()) {
-        return {tokens, src};
+    // Jinja normalizes line endings and removes one trailing newline.
+    std::string src;
+    src.reserve(source.size());
+    for (size_t i = 0; i < source.size(); ++i) {
+        if (source[i] != '\r') {
+            src.push_back(source[i]);
+            continue;
+        }
+        if (i + 1 < source.size() && source[i + 1] == '\n') ++i;
+        src.push_back('\n');
     }
-
-    // Normalize \r\n or \r to \n
-    for (std::string::size_type pos = 0; (pos = src.find("\r\n", pos)) != std::string::npos; ) {
-        src.erase(pos, 1);
-        ++pos;
-    }
-    for (std::string::size_type pos = 0; (pos = src.find("\r", pos)) != std::string::npos; ) {
-        src.replace(pos, 1, 1, '\n');
-        ++pos;
-    }
-
-    // In the default configuration:
-    //  - a single trailing newline is stripped if present
-    //  - other whitespace (spaces, tabs, newlines etc.) is returned unchanged
-    if (source.back() == '\n') {
-        src.pop_back();
-    }
+    if (!src.empty() && src.back() == '\n') src.pop_back();
 
     size_t pos = 0;
     size_t start_pos = 0;
@@ -224,7 +217,7 @@ lexer_result lexer::tokenize(const std::string & source) {
 
             if (!text.empty()) {
                 // JJ_DEBUG("consumed text: '%s'", text.c_str());
-                tokens.push_back({token::text, text, start_pos});
+                emit({token::text, text, start_pos});
                 continue;
             }
         }
@@ -242,7 +235,7 @@ lexer_result lexer::tokenize(const std::string & source) {
                 comment += src[pos++];
             }
             JJ_DEBUG("consumed comment: '%s'", comment.c_str());
-            tokens.push_back({token::comment, comment, start_pos});
+            emit({token::comment, comment, start_pos});
             pos += 2; // Skip the closing #}
             continue;
         }
@@ -272,7 +265,7 @@ lexer_result lexer::tokenize(const std::string & source) {
                 continue;
             }
             if (pos + seq.size() <= src.size() && src.substr(pos, seq.size()) == seq) {
-                tokens.push_back({typ, seq, start_pos});
+                emit({typ, seq, start_pos});
                 if (typ == token::open_expression) {
                     curly_bracket_depth = 0;
                 } else if (typ == token::open_curly_bracket) {
@@ -294,7 +287,7 @@ lexer_result lexer::tokenize(const std::string & source) {
             ++pos; // Skip opening quote
             std::string str = consume_while([ch](char c) { return c != ch; });
             // JJ_DEBUG("consumed string literal: '%s'", str.c_str());
-            tokens.push_back({token::string_literal, str, start_pos});
+            emit({token::string_literal, str, start_pos});
             ++pos; // Skip closing quote
             continue;
         }
@@ -304,7 +297,7 @@ lexer_result lexer::tokenize(const std::string & source) {
             start_pos = pos;
             std::string num = consume_numeric();
             // JJ_DEBUG("consumed numeric literal: '%s'", num.c_str());
-            tokens.push_back({token::numeric_literal, num, start_pos});
+            emit({token::numeric_literal, num, start_pos});
             continue;
         }
 
@@ -313,7 +306,7 @@ lexer_result lexer::tokenize(const std::string & source) {
             start_pos = pos;
             std::string word = consume_while(is_word);
             // JJ_DEBUG("consumed identifier: '%s'", word.c_str());
-            tokens.push_back({token::identifier, word, start_pos});
+            emit({token::identifier, word, start_pos});
             continue;
         }
 

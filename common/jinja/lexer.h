@@ -148,7 +148,7 @@ struct lexer {
 
     // tokenize the source string into a list of tokens
     // may throw lexer_exception on error
-    lexer_result tokenize(const std::string & source);
+    lexer_result tokenize(const std::string & source, size_t max_tokens = SIZE_MAX);
 };
 
 struct lexer_exception : public std::runtime_error {
