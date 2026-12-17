@@ -107,14 +107,18 @@ struct context {
         return res;
     }
 
-    // A namespace can save caller(). Keep its snapshot alive without making
-    // the namespace own the environment that refers back to it.
-    std::weak_ptr<context> save_caller() {
+    // Only a caller saved outside the call block needs a longer-lived
+    // snapshot. The function itself holds a weak reference to avoid cycles
+    // through a namespace in the snapshot.
+    void retain_caller(const value & fn, std::shared_ptr<context> saved) {
         const context * root = this;
         while (root->parent) root = root->parent;
-        auto copy = std::allocate_shared<context>(render_allocator<context>{}, snapshot());
-        root->callers.push_back(copy);
-        return copy;
+        auto & entries = root->callers;
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto & entry) {
+            render_budget::work();
+            return entry.first.expired();
+        }), entries.end());
+        entries.emplace_back(fn, std::move(saved));
     }
 
     // returns nullptr if not found
@@ -148,7 +152,8 @@ struct context {
 private:
     const context * parent = nullptr;
     value_object env;
-    mutable std::vector<std::shared_ptr<context>, render_allocator<std::shared_ptr<context>>> callers;
+    using saved_caller = std::pair<std::weak_ptr<value_t>, std::shared_ptr<context>>;
+    mutable std::vector<saved_caller, render_allocator<saved_caller>> callers;
 };
 
 // values cached in the AST are shared across renders, but stats mutate values, so stats mode gets a fresh copy

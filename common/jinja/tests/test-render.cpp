@@ -88,6 +88,9 @@ void test_containers() {
     require(evaluate(sorted, ctx)->val_str.equals("0 31"), "indexed dictsort lookup");
     require(dict->as_ordered_object().front().second->as_int() == 31, "dictsort changed original");
 
+    const auto missing = compile("{{ obj.0 is undefined }}");
+    require(evaluate(missing, ctx)->val_str.equals("True"), "missing numeric property");
+
     const auto mutate = compile("{% set pair = [1,2] %}{% for a,b in [pair,pair] %}"
                                 "{% set _ = pair.pop() %}{% endfor %}");
     try {
@@ -104,6 +107,42 @@ void test_containers() {
         tree = mk_val<value_tuple>(std::vector<value>{tree, tree});
     }
     check_assignment(dict, tree);
+}
+
+struct tracking_resource : render_resource {
+    size_t live = 0;
+    size_t peak = 0;
+    void * allocate(size_t bytes, size_t alignment) override {
+        if (alignment > alignof(std::max_align_t)) throw std::bad_alloc();
+        auto * p = ::operator new(bytes);
+        live += bytes;
+        peak = std::max(peak, live);
+        return p;
+    }
+    void deallocate(void * p, size_t bytes, size_t) noexcept override {
+        live -= bytes;
+        ::operator delete(p);
+    }
+};
+
+void test_call_storage() {
+    const auto prog = compile("{% macro wrap() %}{{ caller() }}{% endmacro %}"
+                              "{% for x in rows %}{% call wrap() %}{% endcall %}{% endfor %}");
+    auto peak = [&](size_t n) {
+        auto rows = mk_val<value_array>(std::vector<value>(n, mk_val<value_int>(1)));
+        tracking_resource storage;
+        {
+            render_budget scope(SIZE_MAX, SIZE_MAX, &storage);
+            context ctx;
+            ctx.set_val("rows", rows);
+            require(evaluate(prog, ctx)->val_str.empty(), "unexpected call output");
+        }
+        require(storage.live == 0, "call leaked storage");
+        return storage.peak;
+    };
+    // Only the loop's input vector should scale with the iteration count.
+    const auto small = peak(4);
+    require(peak(256) <= small * 2 + 256 * sizeof(value), "transient callers kept alive");
 }
 
 void test_lifetimes() {
@@ -217,6 +256,7 @@ int main() try {
     test_limits();
     test_containers();
     test_lifetimes();
+    test_call_storage();
     test_marks();
     test_reuse();
     return 0;

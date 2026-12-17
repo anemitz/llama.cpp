@@ -549,25 +549,7 @@ value unary_expression::execute_impl(context & ctx) const {
 value if_statement::execute_impl(context & ctx) const {
     value test_val = test->execute(ctx);
     const statements & branch = test_val->as_bool() ? body : alternate;
-    if (branch.empty()) {
-        return mk_val<value_string>();
-    }
-    if (branch.size() == 1) {
-        JJ_DEBUG("IF --> Executing single statement, current block: %s", branch[0]->type().c_str());
-        value single = branch[0]->execute(ctx);
-        if (is_val<value_string>(single)) {
-            return single;
-        }
-        value_string str = mk_val<value_string>();
-        gather_string_parts_move(std::move(single), str);
-        return str;
-    }
-    value_string str = mk_val<value_string>();
-    for (const auto & stmt : branch) {
-        JJ_DEBUG("IF --> Executing body, current block: %s", stmt->type().c_str());
-        gather_string_parts_move(stmt->execute(ctx), str);
-    }
-    return str;
+    return exec_statements(branch, ctx);
 }
 
 value for_statement::execute_impl(context & ctx) const {
@@ -865,7 +847,8 @@ value call_statement::execute_impl(context & ctx) const {
     }
     auto * callee_func = cast_val<value_func>(callee_val);
 
-    const func_handler func = [this, saved = ctx.save_caller()](const func_args & args) -> value {
+    auto snapshot = std::allocate_shared<context>(render_allocator<context>{}, ctx.snapshot());
+    const func_handler func = [this, saved = std::weak_ptr<context>(snapshot)](const func_args & args) -> value {
         auto caller_ctx = saved.lock();
         if (!caller_ctx) throw std::runtime_error("caller context expired");
         if (args.ctx.macro_depth >= JINJA_RECURSIVE_LIMIT) {
@@ -882,15 +865,20 @@ value call_statement::execute_impl(context & ctx) const {
         return res;
     };
 
-    context call_ctx(ctx);
     auto caller = mk_val<value_func>("caller", func);
-    call_ctx.set_val("caller", caller);
-
-    func_args args(call_ctx);
-    exec_call_args(ctx, call_expr->args, args);
-
-    JJ_DEBUG("Calling macro '%s' with %zu arguments", callee_func->name.c_str(), args.count());
-    return callee_func->invoke(args);
+    value result;
+    {
+        context call_ctx(ctx);
+        call_ctx.set_val("caller", caller);
+        func_args args(call_ctx);
+        exec_call_args(ctx, call_expr->args, args);
+        JJ_DEBUG("Calling macro '%s' with %zu arguments", callee_func->name.c_str(), args.count());
+        result = callee_func->invoke(args);
+    }
+    if (caller.use_count() > 1) {
+        ctx.retain_caller(caller, std::move(snapshot));
+    }
+    return result;
 }
 
 member_expression::member_expression(statement_ptr && object, statement_ptr && property, bool computed) :
@@ -996,7 +984,7 @@ value member_expression::execute_impl(context & ctx) const {
         val = object->find(property);
         if (!val || is_val<value_undefined>(val)) {
             // Static names were already checked against builtins above.
-            if (computed) {
+            if (!static_property) {
                 val = try_builtin_func(ctx, property->as_string().str(), object, true);
             } else {
                 val = mk_val<value_undefined>(cast_stmt<identifier>(this->property)->val);
@@ -1021,7 +1009,6 @@ value member_expression::execute_impl(context & ctx) const {
                     val = arr->as_array().at(static_cast<size_t>(index));
                 }
             } else { // value_string
-                // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
                 const auto * str = cast_val<value_string>(object);
                 const auto len = str->val_str.characters();
                 if (index < 0) {
