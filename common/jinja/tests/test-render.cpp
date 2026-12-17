@@ -128,21 +128,34 @@ struct tracking_resource : render_resource {
 void test_call_storage() {
     const auto prog = compile("{% macro wrap() %}{{ caller() }}{% endmacro %}"
                               "{% for x in rows %}{% call wrap() %}{% endcall %}{% endfor %}");
-    auto peak = [&](size_t n) {
+    const auto replaced = compile("{% set ns = namespace(f=none) %}"
+                                  "{% macro keep() %}{% set ns.f = caller %}{% endmacro %}"
+                                  "{% for x in rows %}{% call keep() %}{% endcall %}{% endfor %}{{ ns.f() }}");
+    auto peak = [&](const program & which, size_t n) {
         auto rows = mk_val<value_array>(std::vector<value>(n, mk_val<value_int>(1)));
         tracking_resource storage;
         {
             render_budget scope(SIZE_MAX, SIZE_MAX, &storage);
             context ctx;
             ctx.set_val("rows", rows);
-            require(evaluate(prog, ctx)->val_str.empty(), "unexpected call output");
+            require(evaluate(which, ctx)->val_str.empty(), "unexpected call output");
         }
         require(storage.live == 0, "call leaked storage");
         return storage.peak;
     };
     // Only the loop's input vector should scale with the iteration count.
-    const auto small = peak(4);
-    require(peak(256) <= small * 2 + 256 * sizeof(value), "transient callers kept alive");
+    for (const auto * which : {&prog, &replaced}) {
+        const auto small = peak(*which, 4);
+        require(peak(*which, 256) <= small * 2 + 256 * sizeof(value), "transient callers kept alive");
+    }
+
+    const auto kept = compile("{% set callbacks = [] %}"
+                              "{% macro save() %}{% set _ = callbacks.append(caller) %}{% endmacro %}"
+                              "{% for x in range(2048) %}{% call save() %}{{ x }}{% endcall %}{% endfor %}"
+                              "{{ callbacks[0]() }} {{ callbacks[-1]() }}");
+    render_budget limit(2048 * 900);
+    context ctx;
+    require(evaluate(kept, ctx)->val_str.equals("0 2047"), "lost retained callers");
 }
 
 void test_lifetimes() {
@@ -179,6 +192,13 @@ void test_lifetimes() {
         require(!ref.expired(), "missing namespace");
     }
     require(ref.expired(), "saved caller retained namespace");
+
+    const auto nested = compile("{% set ns = namespace(f=none) %}"
+                                "{% macro wrap() %}{{ caller() }}{% endmacro %}"
+                                "{% macro keep() %}{% set ns.f = caller %}{% endmacro %}"
+                                "{% call wrap() %}{% call keep() %}ok{% endcall %}{% endcall %}{{ ns.f() }}");
+    context ctx;
+    require(evaluate(nested, ctx)->val_str.equals("ok"), "lost nested saved caller");
 }
 
 void test_marks() {
@@ -255,8 +275,8 @@ void operator delete[](void * p, size_t) noexcept { std::free(p); }
 int main() try {
     test_limits();
     test_containers();
-    test_lifetimes();
     test_call_storage();
+    test_lifetimes();
     test_marks();
     test_reuse();
     return 0;

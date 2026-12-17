@@ -854,7 +854,7 @@ value call_statement::execute_impl(context & ctx) const {
         if (args.ctx.macro_depth >= JINJA_RECURSIVE_LIMIT) {
             throw std::runtime_error("macro calls are nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
         }
-        context block_ctx(*caller_ctx); // new scope for block execution
+        context block_ctx(*caller_ctx, args.ctx); // new scope for block execution
         block_ctx.macro_depth = args.ctx.macro_depth + 1;
 
         bind_parameters("caller", this->caller_args, args, block_ctx);

@@ -77,13 +77,18 @@ struct context {
     }
     ~context() = default;
 
-    context(const context & parent) :
+    context(const context & parent) : context(parent, parent) {}
+
+    // The caller block looks up names in its lexical snapshot, while
+    // escaped functions belong to the active render.
+    context(const context & parent, const context & active) :
         src(parent.src),
         current_time(parent.current_time),
         is_get_stats(parent.is_get_stats),
         macro_depth(parent.macro_depth),
         // child scope: own variables only, lookups fall back to the parent (which must outlive this scope)
         parent(&parent),
+        render_root(active.render_root ? active.render_root : &active),
         env(mk_val<value_object>()) {
         env->has_builtins = false;
     }
@@ -99,6 +104,7 @@ struct context {
         }
         context res(*this);
         res.parent = nullptr;
+        res.render_root = nullptr;
         for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
             for (const auto & kv : (*it)->env->as_ordered_object()) {
                 res.env->insert(kv.first, kv.second);
@@ -111,13 +117,17 @@ struct context {
     // snapshot. The function itself holds a weak reference to avoid cycles
     // through a namespace in the snapshot.
     void retain_caller(const value & fn, std::shared_ptr<context> saved) {
-        const context * root = this;
-        while (root->parent) root = root->parent;
+        const context * root = render_root ? render_root : this;
         auto & entries = root->callers;
-        entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto & entry) {
-            render_budget::work();
-            return entry.first.expired();
-        }), entries.end());
+        // Wait for as many new entries as survivors before sweeping again.
+        // This bounds both repeated overwrites and the cost of keeping every caller.
+        if (entries.size() >= root->next_sweep) {
+            render_budget::work(entries.size());
+            entries.erase(std::remove_if(entries.begin(), entries.end(), [](const auto & entry) {
+                return entry.first.expired();
+            }), entries.end());
+            root->next_sweep = 2 * entries.size() + 1;
+        }
         entries.emplace_back(fn, std::move(saved));
     }
 
@@ -151,6 +161,8 @@ struct context {
 
 private:
     const context * parent = nullptr;
+    const context * render_root = nullptr;
+    mutable size_t next_sweep = 1;
     value_object env;
     using saved_caller = std::pair<std::weak_ptr<value_t>, std::shared_ptr<context>>;
     mutable std::vector<saved_caller, render_allocator<saved_caller>> callers;
