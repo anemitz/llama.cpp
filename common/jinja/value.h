@@ -129,7 +129,7 @@ struct value_t {
     struct stats_t {
         bool used = false;
         // ops can be builtin calls or operators: "array_access", "object_access"
-        std::set<std::string> ops;
+        std::set<std::string, std::less<std::string>, render_allocator<std::string>> ops;
         // utility to recursively mark value and its children as used
         static void mark_used(const value & val, bool deep = false, int depth = 0);
     } stats;
