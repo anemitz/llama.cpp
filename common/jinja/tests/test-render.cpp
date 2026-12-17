@@ -143,6 +143,20 @@ void test_lifetimes() {
 }
 
 void test_marks() {
+    for (int n : {511, 512, 513}) {
+        const auto cap = compile("{{ ('a' * " + std::to_string(n) + ") | capitalize }}");
+        context local;
+        require(evaluate(cap, local)->val_str.equals("A" + std::string(n - 1, 'a')), "capitalize restarted");
+    }
+    for (const char * filter : {"title", "capitalize"}) {
+        const auto transform = compile(std::string("{{ ('he' ~ tail) | ") + filter + " }}");
+        context local;
+        local.set_val("tail", mk_val<value_string>(jinja::string("LLO", 2)));
+        auto text = evaluate(transform, local);
+        require(text->val_str.equals("Hello") && text->val_str.parts.size() == 2 &&
+                text->val_str.parts.back().mark == 3, "case changed at a mark boundary");
+    }
+
     const auto prog = compile("{{ ((a ~ '-' ~ b) | replace('-', ':'))[::-1] }}");
     context ctx;
     ctx.set_val("a", mk_val<value_string>(jinja::string("\xc3\xa9", 2)));

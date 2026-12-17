@@ -318,8 +318,7 @@ string & string::append(const string & other) {
             continue;
         }
         render_budget::bytes(part.val.size());
-        if (!parts.empty() && parts.back().mark == part.mark &&
-            part.val.size() <= 512 && parts.back().val.size() <= 512 - part.val.size()) {
+        if (!parts.empty() && parts.back().mark == part.mark) {
             parts.back().val.append(part.val);
         } else {
             parts.push_back(part);
@@ -340,8 +339,7 @@ string & string::append(string && other) {
         if (part.val.empty() && part.mark == 0) {
             continue;
         }
-        if (!parts.empty() && parts.back().mark == part.mark &&
-            part.val.size() <= 512 && parts.back().val.size() <= 512 - part.val.size()) {
+        if (!parts.empty() && parts.back().mark == part.mark) {
             render_budget::bytes(part.val.size());
             parts.back().val.append(part.val);
         } else {
@@ -373,15 +371,18 @@ string string::lowercase() {
     });
 }
 string string::capitalize() {
-    return apply_transform(*this, [](render_string & s) {
-        if (s.empty()) return;
-        s[0] = ::toupper(static_cast<unsigned char>(s[0]));
-        std::transform(s.begin() + 1, s.end(), s.begin() + 1, [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    bool first = true;
+    return apply_transform(*this, [&](render_string & s) {
+        for (char & c : s) {
+            const auto ch = static_cast<unsigned char>(c);
+            c = static_cast<char>(first ? std::toupper(ch) : std::tolower(ch));
+            first = false;
+        }
     });
 }
 string string::titlecase() {
-    return apply_transform(*this, [](render_string & s) {
-        bool capitalize_next = true;
+    bool capitalize_next = true;
+    return apply_transform(*this, [&](render_string & s) {
         for (char &c : s) {
             if (isspace(static_cast<unsigned char>(c))) {
                 capitalize_next = true;
