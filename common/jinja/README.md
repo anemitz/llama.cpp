@@ -23,7 +23,7 @@ target_link_libraries(my_app PRIVATE llama-jinja)
 
 The library includes the lexer, parser, runtime, values, strings and Unicode helpers. It needs only the C++ standard library. Use `jinja::context::set_val` to supply values and mark input strings with `jinja::MARK_INPUT`. See [the standalone test](tests/test-standalone.cpp) for an example that reuses a compiled template across two renders.
 
-The regular llama.cpp build links `llama-common` to this same target. The `common_json` conversions in `json.cpp` and the chat capability detector remain in `llama-common`.
+The regular llama.cpp build includes the same compiled interpreter objects in `llama-common`. The `common_json` conversions in `json.cpp` and the chat capability detector remain in `llama-common`.
 
 ### Reusing render storage
 

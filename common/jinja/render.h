@@ -52,7 +52,8 @@ struct budget_exceeded : std::exception {
 // Scope a fresh context, its input values and evaluation together. Compilation
 // and any result that must outlive the resource belong outside this scope.
 class render_budget {
-    inline static thread_local render_budget * current = nullptr;
+    // A DLL and its callers must share the same per-thread state.
+    static render_budget * & active() noexcept;
     render_budget * previous;
     size_t steps_left;
     size_t bytes_left;
@@ -60,20 +61,25 @@ class render_budget {
 
 public:
     explicit render_budget(size_t steps = SIZE_MAX, size_t bytes = SIZE_MAX, render_resource * resource = nullptr)
-        : previous(current), steps_left(steps), bytes_left(bytes), storage(resource) {
-        current = this;
+        : previous(active()), steps_left(steps), bytes_left(bytes), storage(resource) {
+        active() = this;
     }
     render_budget(const render_budget &) = delete;
     render_budget & operator=(const render_budget &) = delete;
-    ~render_budget() { current = previous; }
+    ~render_budget() { active() = previous; }
 
-    static render_resource * resource() noexcept { return current ? current->storage : nullptr; }
+    static render_resource * resource() noexcept {
+        auto * current = active();
+        return current ? current->storage : nullptr;
+    }
     static void work(size_t n = 1) {
+        auto * current = active();
         if (!current) return;
         if (n > current->steps_left) throw budget_exceeded();
         current->steps_left -= n;
     }
     static void bytes(size_t n, size_t unit = 1) {
+        auto * current = active();
         if (!current || !unit) return;
         if (n > current->bytes_left / unit) throw budget_exceeded();
         current->bytes_left -= n * unit;

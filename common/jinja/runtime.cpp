@@ -15,6 +15,16 @@ thread_local bool g_jinja_debug = false;
 
 namespace jinja {
 
+render_budget * & render_budget::active() noexcept {
+    static thread_local render_budget * current = nullptr;
+    return current;
+}
+
+size_t & recursion_scope::depth() noexcept {
+    static thread_local size_t level = 0;
+    return level;
+}
+
 void enable_debug(bool enable) {
     g_jinja_debug = enable;
 }

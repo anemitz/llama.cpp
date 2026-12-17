@@ -17,13 +17,13 @@ namespace jinja {
 
 // Limit nested value operations independently of template macro depth.
 class recursion_scope {
-    inline static thread_local size_t depth = 0;
+    static size_t & depth() noexcept;
 public:
     recursion_scope() {
-        if (depth >= JINJA_RECURSIVE_LIMIT) throw budget_exceeded();
-        ++depth;
+        if (depth() >= JINJA_RECURSIVE_LIMIT) throw budget_exceeded();
+        ++depth();
     }
-    ~recursion_scope() { --depth; }
+    ~recursion_scope() { --depth(); }
     recursion_scope(const recursion_scope &) = delete;
 };
 

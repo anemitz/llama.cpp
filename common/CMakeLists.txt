@@ -144,7 +144,9 @@ if (BUILD_SHARED_LIBS)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC  llama-common-base)
-target_link_libraries(${TARGET} PRIVATE cpp-httplib llama-jinja)
+target_link_libraries(${TARGET} PRIVATE cpp-httplib)
+# WINDOWS_EXPORT_ALL_SYMBOLS needs the interpreter objects in the DLL itself.
+target_sources(${TARGET} PRIVATE $<TARGET_OBJECTS:llama-jinja-objects>)
 
 if (LLAMA_LLGUIDANCE)
     include(ExternalProject)
