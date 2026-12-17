@@ -12,7 +12,7 @@
 
 #define JJ_DEBUG(msg, ...)  do { if (g_jinja_debug) printf("%s:%-3d : " msg "\n", FILENAME, __LINE__, __VA_ARGS__); } while (0)
 
-extern bool g_jinja_debug;
+extern thread_local bool g_jinja_debug;
 
 namespace jinja {
 
@@ -44,7 +44,7 @@ const T * cast_stmt(const statement_ptr & ptr) {
 // End Helpers
 
 
-// not thread-safe
+// Applies to the current thread.
 void enable_debug(bool enable);
 
 // for visiting AST nodes
@@ -62,10 +62,11 @@ struct context {
 
     visitor_fn visitor;
 
-    // src is optional, used for error reporting
-    context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
+    context(std::string src = "")
+        : src(std::allocate_shared<std::string>(render_allocator<std::string>{}, std::move(src))) {
         env = mk_val<value_object>();
         env->has_builtins = false; // context object has no builtins
+        env->reserve(12);
         env->insert("true",  mk_val<value_bool>(true));
         env->insert("True",  mk_val<value_bool>(true));
         env->insert("false", mk_val<value_bool>(false));
@@ -91,8 +92,9 @@ struct context {
 
     // copy with all visible variables flattened in, for a scope that can outlive its parents (caller() of a call block)
     context snapshot() const {
-        std::vector<const context *> chain;
+        std::vector<const context *, render_allocator<const context *>> chain;
         for (const context * c = this; c; c = c->parent) {
+            render_budget::bytes(sizeof(c));
             chain.push_back(c);
         }
         context res(*this);
@@ -105,9 +107,20 @@ struct context {
         return res;
     }
 
+    // A namespace can save caller(). Keep its snapshot alive without making
+    // the namespace own the environment that refers back to it.
+    std::weak_ptr<context> save_caller() {
+        const context * root = this;
+        while (root->parent) root = root->parent;
+        auto copy = std::allocate_shared<context>(render_allocator<context>{}, snapshot());
+        root->callers.push_back(copy);
+        return copy;
+    }
+
     // returns nullptr if not found
     value find_val(const value & key) {
         for (const context * c = this; c; c = c->parent) {
+            render_budget::work();
             if (value v = c->env->find(key)) {
                 return v;
             }
@@ -115,12 +128,12 @@ struct context {
         return nullptr;
     }
 
-    value get_val(const std::string & name) {
+    value get_val(std::string_view name) {
         auto result = find_val(mk_val<value_string>(name));
-        return result ? result : mk_val<value_undefined>(name);
+        return result ? result : mk_val<value_undefined>(std::string(name));
     }
 
-    void set_val(const std::string & name, const value & val) {
+    void set_val(std::string_view name, const value & val) {
         env->insert(name, val);
     }
 
@@ -135,6 +148,7 @@ struct context {
 private:
     const context * parent = nullptr;
     value_object env;
+    mutable std::vector<std::shared_ptr<context>, render_allocator<std::shared_ptr<context>>> callers;
 };
 
 // values cached in the AST are shared across renders, but stats mutate values, so stats mode gets a fresh copy
@@ -157,6 +171,7 @@ static std::vector<const statement *> stmts_to_ptr(const statements & stmts) {
  * The AST is shared between threads, so visit and execute must be const.
  */
 struct statement {
+    size_t tree_depth = 1;
     size_t pos; // position in source, for debugging
     virtual ~statement() = default;
     virtual std::string type() const { return "Statement"; }
@@ -433,7 +448,7 @@ struct float_literal : public expression {
 struct string_literal : public expression {
     std::string val;
     const value constant; // see cached_val()
-    explicit string_literal(const std::string & val) : val(val), constant(mk_val<value_string>(val)) {}
+    explicit string_literal(const std::string & val) : val(val), constant(mk_val<value_string>(string(val, 0))) {}
     std::string type() const override { return "StringLiteral"; }
     value execute_impl(context & ctx) const override {
         return cached_val<value_string>(ctx, constant);
@@ -613,11 +628,23 @@ struct test_expression : public expression {
     statement_ptr operand;
     bool negate;
     statement_ptr test;
+    std::string test_id;
+    std::string test_name;
 
     test_expression(statement_ptr && operand, bool negate, statement_ptr && test)
         : operand(std::move(operand)), negate(negate), test(std::move(test)) {
         chk_type<expression>(this->operand);
         chk_type<identifier, call_expression>(this->test);
+        if (const auto * id = cast_stmt<identifier>(this->test)) {
+            test_id = id->val;
+        } else if (const auto * call = cast_stmt<call_expression>(this->test)) {
+            if (const auto * callee = cast_stmt<identifier>(call->callee)) {
+                test_id = callee->val;
+            }
+        }
+        if (!test_id.empty()) {
+            test_name = "test_is_" + test_id;
+        }
     }
     std::string type() const override { return "TestExpression"; }
     value execute_impl(context & ctx) const override;
@@ -777,15 +804,18 @@ struct rethrown_exception : public std::exception {
 //////////////////////
 
 static void gather_string_parts_recursive(const value & val, value_string & parts, int depth = 0) {
+    render_budget::work();
     // TODO: probably allow print value_none as "None" string? currently this breaks some templates
     if (is_val<value_string>(val)) {
         const auto & str_val = cast_val<value_string>(val)->val_str;
         parts->val_str.append(str_val);
     } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
-        std::string str_val = val->as_string().str();
-        parts->val_str.append(str_val);
+        const auto str_val = val->as_string();
+        for (const auto & part : str_val.parts) {
+            parts->val_str.append(string(std::string_view(part.val), part.mark));
+        }
     } else if (is_val<value_array>(val) && depth >= JINJA_RECURSIVE_LIMIT) {
-        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+        throw budget_exceeded();
     } else if (is_val<value_array>(val)) {
         const auto & items = cast_val<value_array>(val)->as_array();
         for (const auto & item : items) {
@@ -794,10 +824,23 @@ static void gather_string_parts_recursive(const value & val, value_string & part
     }
 }
 
+inline void gather_string_parts_move(value && val, value_string & parts, int depth = 0) {
+    render_budget::work();
+    if (is_val<value_string>(val)) {
+        if (val.use_count() == 1) {
+            parts->val_str.append(std::move(cast_val<value_string>(val)->val_str));
+        } else {
+            parts->val_str.append(cast_val<value_string>(val)->val_str);
+        }
+    } else {
+        gather_string_parts_recursive(val, parts, depth);
+    }
+}
+
 static std::string render_string_parts(const value_string & parts) {
     std::ostringstream oss;
     for (const auto & part : parts->val_str.parts) {
-        oss << part.val;
+        oss.write(part.val.data(), static_cast<std::streamsize>(part.val.size()));
     }
     return oss.str();
 }

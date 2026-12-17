@@ -15,7 +15,7 @@ int main() {
         const auto & parts = output->val_str.parts;
         if (parts.size() != 3 ||
             parts[0].val != "1:"    || parts[0].is_input() ||
-            parts[1].val != message || !parts[1].is_input() ||
+            std::string_view(parts[1].val) != message || !parts[1].is_input() ||
             parts[2].val != "!"     || parts[2].is_input()) {
             std::fprintf(stderr, "Unexpected output or input marks for %s\n", message.c_str());
             return 1;

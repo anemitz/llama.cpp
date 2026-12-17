@@ -11,7 +11,7 @@
 
 #define FILENAME "jinja-runtime"
 
-bool g_jinja_debug = false;
+thread_local bool g_jinja_debug = false;
 
 namespace jinja {
 
@@ -20,14 +20,21 @@ void enable_debug(bool enable) {
 }
 
 static value_string exec_statements(const statements & stmts, context & ctx) {
-    auto result = mk_val<value_array>();
+    if (stmts.size() == 1) {
+        JJ_DEBUG("Executing statement of type %s", stmts[0]->type().c_str());
+        value single = stmts[0]->execute(ctx);
+        if (is_val<value_string>(single)) {
+            return std::static_pointer_cast<value_string_t>(single);
+        }
+        value_string str = mk_val<value_string>();
+        gather_string_parts_move(std::move(single), str);
+        return str;
+    }
+    value_string str = mk_val<value_string>();
     for (const auto & stmt : stmts) {
         JJ_DEBUG("Executing statement of type %s", stmt->type().c_str());
-        result->push_back(stmt->execute(ctx));
+        gather_string_parts_move(stmt->execute(ctx), str);
     }
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(result, str);
     return str;
 }
 
@@ -55,8 +62,13 @@ static void ensure_key_type_allowed(const value & val) {
 value statement::execute(context & ctx) const {
     std::exception_ptr pending;
     std::string message;
+    render_budget::work();
     try {
         return execute_impl(ctx);
+    } catch (const std::bad_alloc &) {
+        throw;
+    } catch (const budget_exceeded &) {
+        throw;
     } catch (const continue_statement::signal & /* ex */) {
         pending = std::current_exception();
     } catch (const break_statement::signal & /* ex */) {
@@ -287,9 +299,24 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
     if ((is_val<value_string>(left_val) || is_val<value_string>(right_val)) &&
             (op.value == "~" || op.value == "+")) {
         JJ_DEBUG("String concatenation with %s operator", op.value.c_str());
-        auto output = left_val->as_string().append(right_val->as_string());
+        auto append_val = [&](string & dst, value & src) {
+            if (is_val<value_string>(src)) {
+                if (!ctx.is_get_stats && src.use_count() == 1) {
+                    dst.append(std::move(cast_val<value_string>(src)->val_str));
+                } else {
+                    dst.append(cast_val<value_string>(src)->val_str);
+                }
+            } else {
+                dst.append(src->as_string());
+            }
+        };
+        if (is_val<value_string>(left_val) && !ctx.is_get_stats && left_val.use_count() == 1) {
+            append_val(cast_val<value_string>(left_val)->val_str, right_val);
+            return left_val;
+        }
         auto res = mk_val<value_string>();
-        res->val_str = std::move(output);
+        append_val(res->val_str, left_val);
+        append_val(res->val_str, right_val);
         return res;
     }
 
@@ -301,9 +328,11 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) {
+        if (repeat <= 0 || str.empty()) {
             return res;
         }
+        if (static_cast<uint64_t>(repeat) > SIZE_MAX / str.length()) throw budget_exceeded();
+        render_budget::work(static_cast<size_t>(repeat));
         for (int64_t i = 0; i < repeat; ++i) {
             res->val_str.append(str);
         }
@@ -445,29 +474,24 @@ value test_expression::execute_impl(context & ctx) const {
     // NOTE: "value is something" translates to function call "test_is_something(value)"
     const auto & builtins = global_builtins();
 
-    std::string test_id;
     value input = operand->execute(ctx);
 
     func_args args(ctx);
-    args.push_back(input);
-
-    if (is_stmt<identifier>(test)) {
-        test_id = cast_stmt<identifier>(test)->val;
-    } else if (is_stmt<call_expression>(test)) {
-        auto call = cast_stmt<call_expression>(test);
+    if (const auto * call = cast_stmt<call_expression>(test)) {
         if (!is_stmt<identifier>(call->callee)) {
             throw std::runtime_error("Test callee must be an identifier");
         }
-        test_id = cast_stmt<identifier>(call->callee)->val;
-
+        args.reserve(1 + call->args.size());
+        args.push_back(input);
         JJ_DEBUG("Applying test '%s' with arguments to %s", test_id.c_str(), input->type().c_str());
         exec_call_args(ctx, call->args, args);
-
+    } else if (is_stmt<identifier>(test)) {
+        args.reserve(1);
+        args.push_back(input);
     } else {
         throw std::runtime_error("Invalid test expression");
     }
 
-    const std::string test_name = "test_is_" + test_id;
     auto it = builtins.find(test_name);
     JJ_DEBUG("Test expression %s '%s' %s (using function '%s')", operand->type().c_str(), test_id.c_str(), negate ? "(negate)" : "", test_name.c_str());
     if (it == builtins.end()) {
@@ -514,22 +538,25 @@ value unary_expression::execute_impl(context & ctx) const {
 
 value if_statement::execute_impl(context & ctx) const {
     value test_val = test->execute(ctx);
-
-    auto out = mk_val<value_array>();
-    if (test_val->as_bool()) {
-        for (auto & stmt : body) {
-            JJ_DEBUG("IF --> Executing THEN body, current block: %s", stmt->type().c_str());
-            out->push_back(stmt->execute(ctx));
-        }
-    } else {
-        for (auto & stmt : alternate) {
-            JJ_DEBUG("IF --> Executing ELSE body, current block: %s", stmt->type().c_str());
-            out->push_back(stmt->execute(ctx));
-        }
+    const statements & branch = test_val->as_bool() ? body : alternate;
+    if (branch.empty()) {
+        return mk_val<value_string>();
     }
-    // convert to string parts
+    if (branch.size() == 1) {
+        JJ_DEBUG("IF --> Executing single statement, current block: %s", branch[0]->type().c_str());
+        value single = branch[0]->execute(ctx);
+        if (is_val<value_string>(single)) {
+            return single;
+        }
+        value_string str = mk_val<value_string>();
+        gather_string_parts_move(std::move(single), str);
+        return str;
+    }
     value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(out, str);
+    for (const auto & stmt : branch) {
+        JJ_DEBUG("IF --> Executing body, current block: %s", stmt->type().c_str());
+        gather_string_parts_move(stmt->execute(ctx), str);
+    }
     return str;
 }
 
@@ -562,27 +589,40 @@ value for_statement::execute_impl(context & ctx) const {
     }
 
     if (is_val<value_string>(iterable_val)) {
-        // FIXME: byte-based iteration splits UTF-8 codepoints in multibyte strings
         // iterable_val is rebound below, so hold an explicit reference to the source
         const value str_owner = iterable_val;
         const auto * str_val = cast_val<value_string>(str_owner);
-        std::vector<value> chars;
+        value_list chars;
+        render_budget::work(str_val->val_str.length());
+        render_budget::bytes(str_val->val_str.length(), sizeof(value));
         chars.reserve(str_val->val_str.length());
-        for (size_t i = 0; i < str_val->val_str.length(); ++i) {
-            if (auto byte = str_val->val_str.byte_at(i)) {
-                chars.push_back(mk_val<value_string>(std::string(1, *byte)));
-            }
-        }
+        str_val->val_str.each_character(false, [&](uint32_t mark, std::string_view cp) {
+            chars.push_back(mk_val<value_string>(string(cp, mark)));
+        });
         iterable_val = mk_val<value_array>(std::move(chars));
     }
 
-    std::vector<value> items;
+    const auto * loop_id = cast_stmt<identifier>(loopvar);
+    const auto * loop_tuple = loop_id ? nullptr : cast_stmt<tuple_literal>(loopvar);
+    if (!loop_id && !loop_tuple) {
+        throw std::runtime_error("Invalid loop variable(s): " + loopvar->type());
+    }
+
+    const bool has_filter = select_expr && test_expr;
+    const size_t count = is_val<value_object>(iterable_val) ? iterable_val->as_ordered_object().size() : iterable_val->as_array().size();
+    render_budget::work(count);
+    render_budget::bytes(count, 2 * sizeof(value));
+    value_list items;
+    items.reserve(count);
     if (is_val<value_object>(iterable_val)) {
         JJ_DEBUG("%s", "For loop over object keys");
-        auto & obj = iterable_val->as_ordered_object();
-        for (auto & p : obj) {
-            auto tuple = mk_val<value_tuple>(p);
-            items.push_back(std::move(tuple));
+        const auto & obj = iterable_val->as_ordered_object();
+        for (const auto & p : obj) {
+            if (loop_id) {
+                items.push_back(p.first);
+            } else {
+                items.push_back(mk_val<value_tuple>(p));
+            }
         }
         if (ctx.is_get_stats) {
             value_t::stats_t::mark_used(iterable_val);
@@ -590,7 +630,7 @@ value for_statement::execute_impl(context & ctx) const {
         }
     } else {
         JJ_DEBUG("%s", "For loop over array items");
-        auto & arr = iterable_val->as_array();
+        const auto & arr = iterable_val->as_array();
         for (const auto & item : arr) {
             items.push_back(item);
         }
@@ -600,91 +640,74 @@ value for_statement::execute_impl(context & ctx) const {
         }
     }
 
-    std::vector<std::function<void(context &)>> scope_update_fns;
-
-    std::vector<value> filtered_items;
-    for (size_t i = 0; i < items.size(); ++i) {
-        value current = items[i];
-
-        std::function<void(context&)> scope_update_fn = [](context &) { /* no-op */};
-        if (is_stmt<identifier>(loopvar)) {
-            auto id = cast_stmt<identifier>(loopvar)->val;
-
-            if (is_val<value_object>(iterable_val)) {
-                // case example: {% for key in dict %}
-                current = items[i]->as_array()[0];
-                scope_update_fn = [id, &items, i](context & ctx) {
-                    ctx.set_val(id, items[i]->as_array()[0]);
-                };
-            } else {
-                // case example: {% for item in list %}
-                scope_update_fn = [id, &items, i](context & ctx) {
-                    ctx.set_val(id, items[i]);
-                };
+    auto bind_item = [&](context & target, const value & current) {
+        if (loop_id) {
+            target.set_val(cached_val<value_string>(target, loop_id->key), current);
+            return;
+        }
+        const auto & c_arr = current->as_array();
+        for (size_t j = 0; j < loop_tuple->val.size(); ++j) {
+            const auto * elem_id = cast_stmt<identifier>(loop_tuple->val[j]);
+            if (!elem_id) {
+                throw std::runtime_error("Cannot unpack non-identifier type: " + loop_tuple->val[j]->type());
             }
+            target.set_val(cached_val<value_string>(target, elem_id->key), c_arr[j]);
+        }
+    };
 
-        } else if (is_stmt<tuple_literal>(loopvar)) {
-            // case example: {% for key, value in dict %}
-            auto tuple = cast_stmt<tuple_literal>(loopvar);
-            if (!is_val<value_array>(current)) {
-                throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
-            }
-            auto & c_arr = current->as_array();
-            if (tuple->val.size() != c_arr.size()) {
-                throw std::runtime_error(std::string("Too ") + (tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
-            }
-            scope_update_fn = [tuple, &items, i](context & ctx) {
-                auto & c_arr = items[i]->as_array();
-                for (size_t j = 0; j < tuple->val.size(); ++j) {
-                    if (!is_stmt<identifier>(tuple->val[j])) {
-                        throw std::runtime_error("Cannot unpack non-identifier type: " + tuple->val[j]->type());
-                    }
-                    auto id = cast_stmt<identifier>(tuple->val[j])->val;
-                    ctx.set_val(id, c_arr[j]);
+    value_list filtered_storage;
+    if (loop_tuple || has_filter) {
+        if (has_filter) {
+            filtered_storage.reserve(items.size());
+        }
+        for (size_t i = 0; i < items.size(); ++i) {
+            const value & current = items[i];
+            if (loop_tuple) {
+                if (!is_val<value_array>(current)) {
+                    throw std::runtime_error("Cannot unpack non-iterable type: " + current->type());
                 }
-            };
-
-        } else {
-            throw std::runtime_error("Invalid loop variable(s): " + loopvar->type());
-        }
-
-        if (select_expr && test_expr) {
-            context loop_scope(scope);
-            scope_update_fn(loop_scope);
-            value test_val = test_expr->execute(loop_scope);
-            if (!test_val->as_bool()) {
-                continue;
+                const auto & c_arr = current->as_array();
+                if (loop_tuple->val.size() != c_arr.size()) {
+                    throw std::runtime_error(std::string("Too ") + (loop_tuple->val.size() > c_arr.size() ? "few" : "many") + " items to unpack");
+                }
+            }
+            if (has_filter) {
+                context loop_scope(scope);
+                bind_item(loop_scope, current);
+                value test_val = test_expr->execute(loop_scope);
+                if (!test_val->as_bool()) {
+                    continue;
+                }
+                filtered_storage.push_back(current);
             }
         }
-        JJ_DEBUG("For loop: adding item type %s at index %zu", current->type().c_str(), i);
-        filtered_items.push_back(current);
-        scope_update_fns.push_back(scope_update_fn);
     }
-    JJ_DEBUG("For loop: %zu items after filtering", filtered_items.size());
+    const value_list & active_items = has_filter ? filtered_storage : items;
+    JJ_DEBUG("For loop: %zu items after filtering", active_items.size());
 
-    auto result = mk_val<value_array>();
+    value_string str = mk_val<value_string>();
 
     bool noIteration = true;
-    for (size_t i = 0; i < filtered_items.size(); i++) {
-        JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
+    for (size_t i = 0; i < active_items.size(); i++) {
+        JJ_DEBUG("For loop iteration %zu/%zu", i + 1, active_items.size());
         context loop_scope(scope);
         value_object loop_obj = mk_val<value_object>();
         loop_obj->has_builtins = false; // loop object has no builtins
+        loop_obj->reserve(9);
         loop_obj->insert("index", mk_val<value_int>(i + 1));
         loop_obj->insert("index0", mk_val<value_int>(i));
-        loop_obj->insert("revindex", mk_val<value_int>(filtered_items.size() - i));
-        loop_obj->insert("revindex0", mk_val<value_int>(filtered_items.size() - i - 1));
+        loop_obj->insert("revindex", mk_val<value_int>(active_items.size() - i));
+        loop_obj->insert("revindex0", mk_val<value_int>(active_items.size() - i - 1));
         loop_obj->insert("first", mk_val<value_bool>(i == 0));
-        loop_obj->insert("last", mk_val<value_bool>(i == filtered_items.size() - 1));
-        loop_obj->insert("length", mk_val<value_int>(filtered_items.size()));
-        loop_obj->insert("previtem", i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
-        loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
+        loop_obj->insert("last", mk_val<value_bool>(i == active_items.size() - 1));
+        loop_obj->insert("length", mk_val<value_int>(active_items.size()));
+        loop_obj->insert("previtem", i > 0 ? active_items[i - 1] : mk_val<value_undefined>("previtem"));
+        loop_obj->insert("nextitem", i < active_items.size() - 1 ? active_items[i + 1] : mk_val<value_undefined>("nextitem"));
         loop_scope.set_val("loop", loop_obj);
-        scope_update_fns[i](loop_scope);
+        bind_item(loop_scope, active_items[i]);
         try {
-            for (auto & stmt : body) {
-                value val = stmt->execute(loop_scope);
-                result->push_back(val);
+            for (const auto & stmt : body) {
+                gather_string_parts_move(stmt->execute(loop_scope), str);
             }
         } catch (const continue_statement::signal &) {
             continue;
@@ -694,28 +717,23 @@ value for_statement::execute_impl(context & ctx) const {
         noIteration = false;
     }
 
-    JJ_DEBUG("For loop complete, total iterations: %zu", filtered_items.size());
+    JJ_DEBUG("For loop complete, total iterations: %zu", active_items.size());
     if (noIteration) {
-        for (auto & stmt : default_block) {
-            value val = stmt->execute(ctx);
-            result->push_back(val);
+        for (const auto & stmt : default_block) {
+            gather_string_parts_move(stmt->execute(ctx), str);
         }
     }
 
-    // convert to string parts
-    value_string str = mk_val<value_string>();
-    gather_string_parts_recursive(result, str);
     return str;
 }
 
 value set_statement::execute_impl(context & ctx) const {
     auto rhs = val ? val->execute(ctx) : exec_statements(body, ctx);
 
-    if (is_stmt<identifier>(assignee)) {
+    if (const auto * id = cast_stmt<identifier>(assignee)) {
         // case: {% set my_var = value %}
-        auto var_name = cast_stmt<identifier>(assignee)->val;
-        JJ_DEBUG("Setting global variable '%s' with value type %s", var_name.c_str(), rhs->type().c_str());
-        ctx.set_val(var_name, rhs);
+        JJ_DEBUG("Setting global variable '%s' with value type %s", id->val.c_str(), rhs->type().c_str());
+        ctx.set_val(cached_val<value_string>(ctx, id->key), rhs);
 
     } else if (is_stmt<tuple_literal>(assignee)) {
         // case: {% set a, b = value %}
@@ -728,12 +746,11 @@ value set_statement::execute_impl(context & ctx) const {
             throw std::runtime_error(std::string("Too ") + (tuple->val.size() > arr.size() ? "few" : "many") + " items to unpack in set");
         }
         for (size_t i = 0; i < tuple->val.size(); ++i) {
-            auto & elem = tuple->val[i];
-            if (!is_stmt<identifier>(elem)) {
-                throw std::runtime_error("Cannot unpack to non-identifier in set: " + elem->type());
+            const auto * elem_id = cast_stmt<identifier>(tuple->val[i]);
+            if (!elem_id) {
+                throw std::runtime_error("Cannot unpack to non-identifier in set: " + tuple->val[i]->type());
             }
-            auto var_name = cast_stmt<identifier>(elem)->val;
-            ctx.set_val(var_name, arr[i]);
+            ctx.set_val(cached_val<value_string>(ctx, elem_id->key), arr[i]);
         }
 
     } else if (is_stmt<member_expression>(assignee)) {
@@ -745,7 +762,7 @@ value set_statement::execute_impl(context & ctx) const {
         if (!is_stmt<identifier>(member->property)) {
             throw std::runtime_error("Cannot assign to member with non-identifier property");
         }
-        auto prop_name = cast_stmt<identifier>(member->property)->val;
+        const auto & prop_name = cast_stmt<identifier>(member->property)->val;
 
         value object = member->object->execute(ctx);
         if (!is_val<value_object>(object)) {
@@ -753,6 +770,7 @@ value set_statement::execute_impl(context & ctx) const {
         }
         auto obj_ptr = cast_val<value_object>(object);
         JJ_DEBUG("Setting object property '%s' with value type %s", prop_name.c_str(), rhs->type().c_str());
+        check_assignment(object, rhs);
         obj_ptr->insert(cached_val<value_string>(ctx, member->static_property), rhs);
 
     } else {
@@ -808,29 +826,29 @@ static inline void bind_parameters(const std::string & name, const statements & 
 }
 
 value macro_statement::execute_impl(context & ctx) const {
-    if (!is_stmt<identifier>(this->name)) {
+    const auto * id = cast_stmt<identifier>(this->name);
+    if (!id) {
         throw std::runtime_error("Macro name must be an identifier");
     }
-    std::string name = cast_stmt<identifier>(this->name)->val;
 
-    const func_handler func = [this, name](const func_args & args) -> value {
+    const func_handler func = [this, id](const func_args & args) -> value {
         if (args.ctx.macro_depth >= JINJA_RECURSIVE_LIMIT) {
             throw std::runtime_error("macro calls are nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
         }
         context macro_ctx(args.ctx); // new scope for macro execution
         macro_ctx.macro_depth = args.ctx.macro_depth + 1;
 
-        bind_parameters(name, this->args, args, macro_ctx);
+        bind_parameters(id->val, this->args, args, macro_ctx);
 
         // execute macro body
-        JJ_DEBUG("Executing macro '%s' body with %zu statements", name.c_str(), this->body.size());
+        JJ_DEBUG("Executing macro '%s' body with %zu statements", id->val.c_str(), this->body.size());
         auto res = exec_statements(this->body, macro_ctx);
-        JJ_DEBUG("Macro '%s' execution complete, result: %s", name.c_str(), res->val_str.str().c_str());
+        JJ_DEBUG("Macro '%s' execution complete, result: %s", id->val.c_str(), res->val_str.str().c_str());
         return res;
     };
 
-    JJ_DEBUG("Defining macro '%s' with %zu parameters", name.c_str(), args.size());
-    ctx.set_val(name, mk_val<value_func>(name, func));
+    JJ_DEBUG("Defining macro '%s' with %zu parameters", id->val.c_str(), args.size());
+    ctx.set_val(cached_val<value_string>(ctx, id->key), mk_val<value_func>(id->val, func));
     return mk_val<value_undefined>();
 }
 
@@ -846,10 +864,9 @@ value call_statement::execute_impl(context & ctx) const {
     }
     auto * callee_func = cast_val<value_func>(callee_val);
 
-    // caller() can be saved and called after this scope ended, it owns a snapshot of the variables
-    auto caller_ctx = std::make_shared<context>(ctx.snapshot());
-
-    const func_handler func = [this, caller_ctx](const func_args & args) -> value {
+    const func_handler func = [this, saved = ctx.save_caller()](const func_args & args) -> value {
+        auto caller_ctx = saved.lock();
+        if (!caller_ctx) throw std::runtime_error("caller context expired");
         if (args.ctx.macro_depth >= JINJA_RECURSIVE_LIMIT) {
             throw std::runtime_error("macro calls are nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
         }
@@ -865,7 +882,8 @@ value call_statement::execute_impl(context & ctx) const {
     };
 
     context call_ctx(ctx);
-    call_ctx.set_val("caller", mk_val<value_func>("caller", func));
+    auto caller = mk_val<value_func>("caller", func);
+    call_ctx.set_val("caller", caller);
 
     func_args args(call_ctx);
     exec_call_args(ctx, call_expr->args, args);
@@ -900,24 +918,35 @@ value member_expression::execute_impl(context & ctx) const {
             if (is_val<value_array>(object)) {
                 arr_size = static_cast<int64_t>(object->as_array().size());
             } else if (is_val<value_string>(object)) {
-                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.length());
+                arr_size = static_cast<int64_t>(cast_val<value_string>(object)->val_str.characters());
             }
             auto s = cast_stmt<slice_expression>(this->property);
             value step_val  = s->step_expr  ? s->step_expr->execute(ctx)  : mk_val<value_int>(1);
             value start_val = s->start_expr ? s->start_expr->execute(ctx) : (step_val->as_int() < 0 ? mk_val<value_int>(arr_size - 1) : mk_val<value_int>(0));
-            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : (step_val->as_int() < 0 ? mk_val<value_int>(-1) : mk_val<value_int>(arr_size));
+            value stop_val  = s->stop_expr  ? s->stop_expr->execute(ctx)  : (step_val->as_int() < 0 ? mk_val<value_int>(-arr_size - 1) : mk_val<value_int>(arr_size));
 
             // translate to function call: obj.slice(start, stop, step)
             JJ_DEBUG("Member expression is a slice: start %s, stop %s, step %s",
                      start_val->as_repr().c_str(),
                      stop_val->as_repr().c_str(),
                      step_val->as_repr().c_str());
-            auto slice_func = try_builtin_func(ctx, "slice", object);
+            if (ctx.is_get_stats) {
+                value_t::stats_t::mark_used(object);
+                object->stats.ops.insert("slice");
+            }
+            const auto & builtins = object->get_builtins();
+            const auto slice_it = builtins.find("slice");
+            if (slice_it == builtins.end()) {
+                throw std::runtime_error("Unknown (built-in) filter 'slice' for type " + object->type());
+            }
             func_args args(ctx);
+            args.func_name = "slice";
+            args.reserve(4);
+            args.push_back(object);
             args.push_back(start_val);
             args.push_back(stop_val);
             args.push_back(step_val);
-            return slice_func->invoke(args);
+            return slice_it->second(args);
         } else {
             property = this->property->execute(ctx);
         }
@@ -965,7 +994,12 @@ value member_expression::execute_impl(context & ctx) const {
     } else if (is_val<value_object>(object)) {
         val = object->find(property);
         if (!val || is_val<value_undefined>(val)) {
-            val = try_builtin_func(ctx, property->as_string().str(), object, true);
+            // Static names were already checked against builtins above.
+            if (computed) {
+                val = try_builtin_func(ctx, property->as_string().str(), object, true);
+            } else {
+                val = mk_val<value_undefined>(cast_stmt<identifier>(this->property)->val);
+            }
         }
         JJ_DEBUG("Accessed property '%s' value, got type: %s", property->as_string().str().c_str(), val->type().c_str());
 
@@ -988,7 +1022,7 @@ value member_expression::execute_impl(context & ctx) const {
             } else { // value_string
                 // FIXME: byte-based indexing splits UTF-8 codepoints in multibyte strings
                 const auto * str = cast_val<value_string>(object);
-                const auto len = str->val_str.length();
+                const auto len = str->val_str.characters();
                 if (index < 0) {
                     // Avoid negating INT64_MIN.
                     const uint64_t distance = static_cast<uint64_t>(-(index + 1)) + 1;
@@ -997,10 +1031,7 @@ value member_expression::execute_impl(context & ctx) const {
                         : -1;
                 }
                 if (index >= 0 && static_cast<uint64_t>(index) < len) {
-                    const auto byte = str->val_str.byte_at(static_cast<size_t>(index));
-                    if (byte) {
-                        val = mk_val<value_string>(std::string(1, *byte));
-                    }
+                    val = mk_val<value_string>(str->val_str.slice(index, index + 1, 1));
                 }
             }
 
@@ -1038,6 +1069,7 @@ value member_expression::execute_impl(context & ctx) const {
 value call_expression::execute_impl(context & ctx) const {
     // gather arguments
     func_args args(ctx);
+    args.reserve(this->args.size());
     exec_call_args(ctx, this->args, args);
     // execute callee
     value callee_val = callee->execute(ctx);
@@ -1054,7 +1086,7 @@ value keyword_argument_expression::execute_impl(context & ctx) const {
         throw std::runtime_error("Keyword argument key must be identifiers");
     }
 
-    std::string k = cast_stmt<identifier>(key)->val;
+    const auto & k = cast_stmt<identifier>(key)->val;
     JJ_DEBUG("Keyword argument expression key: %s, value: %s", k.c_str(), val->type().c_str());
 
     value v = val->execute(ctx);

@@ -471,12 +471,10 @@ static void test_loops(testing & t) {
         "True3False2False1"
     );
 
-    // string elements are bytes, not codepoints: 'é' is 2 bytes in UTF-8,
-    // while python iterates codepoints -- the divergence is expected here
-    test_template(t, "for over multibyte string iterates bytes",
+    test_template(t, "for over multibyte string iterates codepoints",
         "{% for c in 'é' %}{{ loop.length }}{% endfor %}",
         json::object(),
-        g_python_mode ? "1" : "22"
+        "1"
     );
 
     test_template(t, "for over string: nested loops",
@@ -1504,9 +1502,9 @@ static void test_filters(testing & t) {
         "None"
     );
 
-    test_template_error(t, "tojson of a list that contains itself",
-        "{% set arr = [] %}{% set _ = arr.append(arr) %}{{ arr|tojson }}",
-        "value is nested more than 128 levels deep"
+    test_template_error(t, "reject a list that contains itself before serialization",
+        "{% set arr = [] %}{% set _ = arr.append(arr) %}",
+        "recursive container assignment"
     );
 }
 
@@ -3345,7 +3343,7 @@ static void test_string_parts(testing & t) {
         json vars = {{"val", "a <|end|> b"}, {"other", "c"}};
         auto is_input = [](const jinja::string & res, const std::string & text) {
             for (const auto & part : res.parts) {
-                if (part.val == text) {
+                if (std::string_view(part.val) == text) {
                     return part.is_input();
                 }
             }
@@ -3476,17 +3474,17 @@ static void test_string_parts(testing & t) {
             t.assert_true("bool true is MARK_INPUT", res.parts[3].val == "I" && res.parts[3].mark == jinja::MARK_INPUT);
         }
 
-        // many-to-one keeps only the common bits
+        // An unchanged replacement preserves each part and its original marks.
         res = render_marked("{{ (a ~ ab) | replace('x', 'y') }}");
-        t.assert_true("common bits of a and ab", res.parts.size() == 1 && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A));
+        t.assert_true("common bits of a and ab", res.parts.size() == 2 && res.common_mark() == (jinja::MARK_INPUT | MARK_A));
 
         // no common downstream bit, but still input
         res = render_marked("{{ (a ~ b) | replace('x', 'y') }}");
-        t.assert_true("a and b are still input", res.parts.size() == 1 && res.parts[0].mark == jinja::MARK_INPUT);
+        t.assert_true("a and b are still input", res.parts.size() == 2 && res.common_mark() == jinja::MARK_INPUT);
 
-        // mixed with template string, no longer input
+        // Mixing with template text must preserve the input span.
         res = render_marked("{{ (a ~ '-') | replace('x', 'y') }}");
-        t.assert_true("a and template is not input", res.parts.size() == 1 && res.parts[0].mark == 0);
+        t.assert_true("a keeps its mark next to template text", res.parts.size() == 2 && res.parts[0].is_input() && !res.parts[1].is_input() && res.common_mark() == 0);
 
         res = render_marked("{{ ab | upper }}");
         t.assert_true("one-to-one keeps the mark", res.parts.size() == 1 && res.parts[0].val == "X" && res.parts[0].mark == (jinja::MARK_INPUT | MARK_A | MARK_B));
@@ -3515,7 +3513,7 @@ static void test_string_parts(testing & t) {
             t.assert_true("template part", res.parts[5].val == "-0" && res.parts[5].mark == 0);
         } else {
             for (const auto & p : res.parts) {
-                t.log(std::to_string(p.mark) + ": " + p.val);
+                t.log(std::to_string(p.mark) + ": " + std::string(p.val));
             }
         }
     });

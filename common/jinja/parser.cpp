@@ -49,8 +49,22 @@ public:
     // NOTE: start_pos is the token index, used for error reporting
     template<typename T, typename... Args>
     std::unique_ptr<T> mk_stmt(size_t start_pos, Args&&... args) {
+        size_t depth = 1;
+        auto child_depth = [&](const statement_ptr & child) {
+            if (child) depth = std::max(depth, child->tree_depth + 1);
+        };
+        auto inspect = [&](const auto & arg) {
+            using arg_type = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<arg_type, statement_ptr>) child_depth(arg);
+            if constexpr (std::is_same_v<arg_type, statements>) {
+                for (const auto & child : arg) child_depth(child);
+            }
+        };
+        (inspect(args), ...);
+        if (depth > JINJA_RECURSIVE_LIMIT) throw budget_exceeded();
         auto ptr = std::make_unique<T>(std::forward<Args>(args)...);
         assert(start_pos < tokens.size());
+        ptr->tree_depth = depth;
         ptr->pos = tokens[start_pos].pos;
         return ptr;
     }

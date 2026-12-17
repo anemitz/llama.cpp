@@ -1197,8 +1197,8 @@ static std::vector<std::string> chat_collect_media_markers(const std::vector<com
 }
 
 // split text at each marker, the marker gets COMMON_CHAT_MARK_MEDIA
-static void chat_split_media_markers(const std::string & text, uint32_t mark, const std::vector<std::string> & markers,
-                                     const std::function<void(std::string, uint32_t)> & out) {
+static void chat_split_media_markers(std::string_view text, uint32_t mark, const std::vector<std::string> & markers,
+                                     const std::function<void(std::string_view, uint32_t)> & out) {
     size_t start = 0;
     while (true) {
         size_t pos = std::string::npos;
@@ -1228,10 +1228,10 @@ static void chat_split_media_markers(const std::string & text, uint32_t mark, co
 static void chat_mark_media(const jinja::value & val, const std::vector<std::string> & markers) {
     if (jinja::is_val<jinja::value_string>(val)) {
         auto & str = std::static_pointer_cast<jinja::value_string_t>(val)->val_str;
-        std::vector<jinja::string_part> parts;
+        decltype(str.parts) parts;
         for (const auto & part : str.parts) {
-            chat_split_media_markers(part.val, part.mark, markers, [&](std::string text, uint32_t mark) {
-                parts.push_back({ mark, std::move(text) });
+            chat_split_media_markers(part.val, part.mark, markers, [&](std::string_view text, uint32_t mark) {
+                parts.push_back({ mark, jinja::render_string(text) });
             });
         }
         str.parts = std::move(parts);
@@ -1306,7 +1306,7 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.mark});
+        result.parts.push_back({std::string(part.val), part.mark});
     }
 
     // TODO: improve this later
@@ -1890,8 +1890,8 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     if (media_markers.empty()) {
         params.prompt = common_chat_prompt(std::string(buf.data(), res));
     } else {
-        chat_split_media_markers(std::string(buf.data(), res), 0, media_markers, [&](std::string text, uint32_t mark) {
-            params.prompt.parts.push_back({ std::move(text), mark });
+        chat_split_media_markers(std::string(buf.data(), res), 0, media_markers, [&](std::string_view text, uint32_t mark) {
+            params.prompt.parts.push_back({ std::string(text), mark });
         });
     }
     if (!inputs.json_schema.empty()) {
