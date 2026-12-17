@@ -117,6 +117,7 @@ add_library(${TARGET}
     trie.h
     unicode.cpp
     unicode.h
+    jinja/json.cpp
     jinja/lexer.cpp
     jinja/lexer.h
     jinja/parser.cpp

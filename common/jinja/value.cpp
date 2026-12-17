@@ -2,9 +2,6 @@
 #include "unicode.h"
 #include "value.h"
 
-// for converting from JSON to jinja values
-#include "json.h"
-
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1672,39 +1669,6 @@ const func_builtins & value_func_t::get_builtins() const {
 //////////////////////////////////
 
 
-// the runtime walks values with recursion, a deeper input overflows the stack
-static value from_json(const common_json & j, uint32_t mark, int depth = 0) {
-    if (j.is_null()) {
-        return mk_val<value_none>();
-    } else if (j.is_boolean()) {
-        return mk_val<value_bool>(j.get<bool>());
-    } else if (j.is_number_integer()) {
-        return mk_val<value_int>(j.get<int64_t>());
-    } else if (j.is_number_float()) {
-        return mk_val<value_float>(j.get<double>());
-    } else if (j.is_string()) {
-        auto str = mk_val<value_string>(j.get<std::string>());
-        str->mark_input(mark);
-        return str;
-    } else if ((j.is_array() || j.is_object()) && depth >= JINJA_RECURSIVE_LIMIT) {
-        throw std::invalid_argument("JSON is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
-    } else if (j.is_array()) {
-        auto arr = mk_val<value_array>();
-        for (const auto & item : j) {
-            arr->push_back(from_json(item, mark, depth + 1));
-        }
-        return arr;
-    } else if (j.is_object()) {
-        auto obj = mk_val<value_object>();
-        for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark, depth + 1));
-        }
-        return obj;
-    } else {
-        throw std::runtime_error("Unsupported JSON value type");
-    }
-}
-
 // compare operator for value_t
 bool value_compare(const value & a, const value & b, value_compare_op op) {
     auto cmp = [&]() {
@@ -1772,11 +1736,6 @@ bool value_compare(const value & a, const value & b, value_compare_op op) {
     return result;
 }
 
-template<>
-value value_from_json(const common_json & json_val, uint32_t mark) {
-    return from_json(json_val, mark);
-}
-
 static void value_mark_input_impl(const value & val, uint32_t mark, int depth) {
     if (is_val<value_string>(val)) {
         std::static_pointer_cast<value_string_t>(val)->mark_input(mark);
@@ -1798,18 +1757,6 @@ static void value_mark_input_impl(const value & val, uint32_t mark, int depth) {
 
 void value_mark_input(const value & val, uint32_t mark) {
     value_mark_input_impl(val, mark, 0);
-}
-
-template<>
-void global_from_json(context & ctx, const common_json & json_obj, uint32_t mark) {
-    // printf("global_from_json: %s\n" , json_obj.dump(2).c_str());
-    if (json_obj.is_null() || !json_obj.is_object()) {
-        throw std::runtime_error("global_from_json: input JSON value must be an object");
-    }
-    for (auto it = json_obj.begin(); it != json_obj.end(); ++it) {
-        JJ_DEBUG("global_from_json: setting key '%s'", it.key().c_str());
-        ctx.set_val(it.key(), from_json(it.value(), mark));
-    }
 }
 
 // a float as Python's repr() and str() write it: the shortest digits that read back as the same value

@@ -4,6 +4,27 @@ A Jinja template engine implementation in C++, originally inspired by [huggingfa
 
 The implementation can be found in the `common/jinja` directory.
 
+## Standalone C++17 build
+
+From the repository root, build the interpreter and run its standalone test.
+
+```sh
+cmake -S common/jinja -B build-jinja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-jinja --config Release
+ctest --test-dir build-jinja -C Release --output-on-failure
+```
+
+To embed the interpreter in another CMake project, add the source directory and link the static library.
+
+```cmake
+add_subdirectory(llama.cpp/common/jinja)
+target_link_libraries(my_app PRIVATE llama-jinja)
+```
+
+The library includes the lexer, parser, runtime, values, strings and Unicode helpers. It needs only the C++ standard library. Use `jinja::context::set_val` to supply values and mark input strings with `jinja::MARK_INPUT`. See [the standalone test](tests/test-standalone.cpp) for an example that reuses a compiled template across two renders.
+
+The regular llama.cpp build includes the interpreter in `llama-common` together with the `common_json` conversions in `json.cpp` and the chat capability detector. Use only one of the two libraries in an executable.
+
 ## Key Features
 
 - Input marking: security against special token injection
