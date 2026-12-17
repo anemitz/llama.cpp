@@ -1,6 +1,11 @@
-foreach(name standalone resource)
+find_package(Threads REQUIRED)
+foreach(name standalone resource render)
     add_executable(test-jinja-${name} test-${name}.cpp)
     target_link_libraries(test-jinja-${name} PRIVATE llama-jinja)
     add_test(NAME test-jinja-${name} COMMAND test-jinja-${name})
     set_tests_properties(test-jinja-${name} PROPERTIES LABELS "main;behavior")
 endforeach()
+target_link_libraries(test-jinja-render PRIVATE Threads::Threads)
+
+add_executable(bench-jinja-render EXCLUDE_FROM_ALL bench-render.cpp)
+target_link_libraries(bench-jinja-render PRIVATE llama-jinja)

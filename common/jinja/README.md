@@ -6,7 +6,7 @@ The implementation can be found in the `common/jinja` directory.
 
 ## Standalone C++17 build
 
-From the repository root, build the interpreter and run its standalone test.
+From the repository root, build the interpreter and run its standalone tests.
 
 ```sh
 cmake -S common/jinja -B build-jinja -DCMAKE_BUILD_TYPE=Release
@@ -25,6 +25,43 @@ The library includes the lexer, parser, runtime, values, strings and Unicode hel
 
 The regular llama.cpp build links `llama-common` to this same target. The `common_json` conversions in `json.cpp` and the chat capability detector remain in `llama-common`.
 
+### Reusing render storage
+
+Compile once outside the render scope. Use a fresh context and one buffer per worker. For example, given a compiled `program` that renders `message`:
+
+```cpp
+std::vector<unsigned char> storage(256 * 1024);
+jinja::render_buffer buffer(storage.data(), storage.size());
+auto render = [&](const std::string & message, std::string & output) {
+    buffer.reset();
+    jinja::render_budget budget(100000, 1024 * 1024, &buffer);
+    jinja::context ctx;
+    ctx.set_val("message", jinja::mk_val<jinja::value_string>(
+        jinja::string(message, jinja::MARK_INPUT)));
+    jinja::runtime rt(ctx);
+    auto result = rt.gather_string_parts(rt.execute(program));
+    output.clear();
+    for (const auto & part : result->val_str.parts) {
+        output.append(part.val.data(), part.val.size());
+    }
+};
+```
+
+The example flattens text for a consumer that only needs bytes. Copy each part and its mark separately if the consumer distinguishes input from template text. Destroy all values, shared and weak references, and containers using the resource before resetting it. Keep the program alive during evaluation. A custom `render_resource` can supply aligned storage instead.
+
+The optional thread-local budget counts work units and cumulative byte charges for allocations and intermediate text. These charges can count the same data more than once. They do not measure process memory or elapsed time. Exceeding either budget throws `jinja::budget_exceeded`. A full buffer throws `std::bad_alloc`. Both failures unwind the scope. Without a scope, the interpreter uses the heap. Compilation is separate and `lexer().tokenize(source, max_tokens)` accepts an optional token limit.
+
+Callers can still supply standard strings and vectors. Parts, arrays and ordered entries now use allocator-aware storage. Use `std::string_view(part.val)` for a borrowed view, `std::string(part.val)` for an owned copy and `auto` for container references. Rebuild consumers when switching to this version.
+
+### Render benchmark
+
+```sh
+cmake --build build-jinja --config Release --target bench-jinja-render
+./build-jinja/tests/bench-jinja-render
+```
+
+With a multi-configuration generator, use the executable in `tests/Release/`. An optional argument names a chat template. The benchmark compiles once, renders a fixed three-message conversation, checks output against the heap result and reports median time over nine batches of 500 renders after warm-up. Buffer usage includes storage consumed by temporary values. Some templates, filters, diagnostics and output copies can still allocate on the heap.
+
 ## Key Features
 
 - Input marking: security against special token injection
@@ -37,7 +74,7 @@ The regular llama.cpp build links `llama-common` to this same target. The `commo
 
 - `jinja::lexer`: Processes Jinja source code and converts it into a list of tokens
     - Uses a predictive parser
-    - Unlike huggingface.js, input is **not** pre-processed - the parser processes source as-is, allowing source tracing on error
+    - Source positions refer to text after newline normalization
 - `jinja::parser`: Consumes tokens and compiles them into a `jinja::program` (effectively an AST)
 - `jinja::runtime` Executes the compiled program with a given context
     - Each `statement` or `expression` recursively calls `execute(ctx)` to traverse the AST
@@ -75,17 +112,16 @@ Since template output is a plain string, distinguishing legitimate special token
 
 ### Solution
 
-The llama.cpp Jinja engine introduces `jinja::string` (see `jinja/string.h`), which wraps `std::string` and preserves origin metadata.
+The llama.cpp Jinja engine introduces `jinja::string` (see `jinja/string.h`), which holds marked text spans and preserves origin metadata.
 
 **Implementation:**
 - Each string part has a `uint32_t mark` bitfield. `0` means the part comes from the template, non-zero means it comes from user input (`is_input()` returns true)
 - Bit 0 (`jinja::MARK_INPUT`) is always set on input parts. Bits 1-31 are free for downstream code to define (e.g. to tell apart different kinds of input); the Jinja engine does not interpret them
 - String transformations preserve the mark according to:
   - **One-to-one** (e.g., uppercase, lowercase): preserve the mark
-  - **One-to-many** (e.g., split): result gets the bits common to **ALL** input parts (bitwise AND), so it is input **only if ALL** input parts are input
-  - **Many-to-one** (e.g., replace): same as one-to-many
+  - Slicing, splitting and replacing preserve the marks of retained spans. Replacement text carries its own marks.
 
-For string concatenation (`~`, `+` and `join`), string parts will be appended to the new string as-is, while preserving their marks. Consecutive output parts are merged only when their marks are equal.
+For string concatenation (`~`, `+` and `join`), string parts will be appended to the new string as-is, while preserving their marks. Adjacent spans with equal marks may be combined.
 
 **Enabling Input Marking:**
 
