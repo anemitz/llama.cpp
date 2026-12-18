@@ -39,7 +39,7 @@ struct ggml_metal {
     ggml_metal_pipelines_t pipelines_ext;
 
     bool use_concurrency;
-    bool use_graph_optimize;
+    ggml_graph_optimizer_t optimizer;
 
     int debug_graph;
 
@@ -146,10 +146,8 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
             res->debug_graph = val ? atoi(val) : 0;
         }
 
-        res->use_graph_optimize = true;
-
-        if (getenv("GGML_METAL_GRAPH_OPTIMIZE_DISABLE") != NULL) {
-            res->use_graph_optimize = false;
+        if (getenv("GGML_METAL_GRAPH_OPTIMIZE_DISABLE") == NULL) {
+            res->optimizer = ggml_graph_optimizer_init();
         }
 
         res->finfo = ggml_metal_device_get_fusion_info(dev);
@@ -160,7 +158,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
-        GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+        GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->optimizer ? "true" : "false");
 
         res->capture_compute = 0;
         res->capture_started = false;
@@ -219,6 +217,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
         ggml_metal_pipelines_free(ctx->pipelines_ext);
         ctx->pipelines_ext = nil;
     }
+
+    ggml_graph_optimizer_free(ctx->optimizer);
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
         GGML_LOG_DEBUG("%s: fusion stats:\n", __func__);
@@ -729,8 +729,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     //const int64_t t_start = ggml_time_us();
 
-    if (ctx->use_graph_optimize) {
-        ggml_graph_optimize(gf);
+    if (ctx->optimizer) {
+        ggml_graph_optimize(ctx->optimizer, gf);
     }
 
     //printf("%s: graph optimize took %.3f ms\n", __func__, (ggml_time_us() - t_start) / 1000.0);

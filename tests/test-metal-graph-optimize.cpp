@@ -8,8 +8,23 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
+
+// Reuse the optimizer after freeing the previous graph's context.
+static ggml_graph_optimizer_t optimizer;
+
+static void optimize(ggml_cgraph * graph) {
+    std::vector<ggml_tensor *> expected(graph->nodes, graph->nodes + graph->n_nodes);
+    ggml_graph_optimizer_t fresh = ggml_graph_optimizer_init();
+    ggml_graph_optimize(fresh, graph);
+    ggml_graph_optimizer_free(fresh);
+
+    std::swap_ranges(expected.begin(), expected.end(), graph->nodes);
+    ggml_graph_optimize(optimizer, graph);
+    GGML_ASSERT(std::equal(expected.begin(), expected.end(), graph->nodes));
+}
 
 static constexpr int     n_tensors = 64;
 static constexpr float   scale     = 2.0f;
@@ -102,7 +117,7 @@ static std::vector<int> reorder_mul_mat_add(int64_t rows, add_operand_kind kind)
     ggml_cgraph * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, add);
     ggml_build_forward_expand(graph, other);
-    ggml_graph_optimize(graph);
+    optimize(graph);
     const std::vector<int> res = node_positions(graph, { mm, add, other });
 
     ggml_backend_buffer_free(weights);
@@ -221,7 +236,7 @@ static void expand_all(ggml_cgraph * graph, const std::vector<ggml_tensor *> & o
 static ggml_cgraph * optimized_graph(ggml_context * ctx, const std::vector<ggml_tensor *> & outputs) {
     ggml_cgraph * graph = ggml_new_graph(ctx);
     expand_all(graph, outputs);
-    ggml_graph_optimize(graph);
+    optimize(graph);
     return graph;
 }
 
@@ -278,8 +293,10 @@ int main() {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
+    optimizer = ggml_graph_optimizer_init();
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
         (check_encoder_skips_weight_residual() ? 0 : 1);
 
+    ggml_graph_optimizer_free(optimizer);
     return failures == 0 ? 0 : 1;
 }
