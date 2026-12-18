@@ -957,7 +957,7 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
     GGML_ASSERT(n_raw <= GGML_METAL_FUSION_MAX);
 
     // keep all external inputs alive until the fused output
-    // seen holds every source and node of the pattern, so it needs no allocation
+    // each operation contributes at most GGML_MAX_SRC sources and the node itself
     const ggml_tensor * seen[GGML_METAL_FUSION_MAX*(GGML_MAX_SRC + 1)];
     int n_seen = 0;
 
@@ -965,7 +965,14 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
         ggml_tensor * node = gf->nodes[node_idx + j];
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             ggml_tensor * src = node->src[s];
-            if (src && std::find(seen, seen + n_seen, src) == seen + n_seen) {
+            if (!src) {
+                continue;
+            }
+            int k = 0;
+            while (k < n_seen && seen[k] != src) {
+                ++k;
+            }
+            if (k == n_seen) {
                 seen[n_seen++] = src;
                 add_alloc_dep(user_data, src, gf->nodes[last_node]);
             }
