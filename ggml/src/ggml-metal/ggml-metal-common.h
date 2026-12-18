@@ -44,7 +44,7 @@ bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, const struct ggml_tensor * tenso
 // - new dst range overlaps with any existing range (src or dst)
 bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, const struct ggml_tensor * tensor);
 
-// the working storage of ggml_graph_optimize, which grows to the largest graph optimized with it and is then reused
+// one optimizer per context, with serialized access to its working storage
 typedef struct ggml_graph_optimizer * ggml_graph_optimizer_t;
 
 ggml_graph_optimizer_t ggml_graph_optimizer_init(void);

@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <mutex>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -380,9 +381,10 @@ struct node_info {
     }
 };
 
-// the working storage of ggml_graph_optimize
-// the vectors keep their capacity, so repeated plans can reuse storage after warm-up
+// keep the working storage between graph reorders on this context
 struct ggml_graph_optimizer {
+    std::mutex mutex;
+
     std::vector<ggml_tensor *> nodes; // the nodes of the graph in their original order
     std::vector<node_info>     infos; // the nodes with the fusable ones packed together
     std::vector<int>           order; // the new order of infos
@@ -593,6 +595,8 @@ static void ggml_metal_graph_optimize_reorder(ggml_graph_optimizer_t opt) {
 }
 
 void ggml_graph_optimize(ggml_graph_optimizer_t opt, ggml_cgraph * gf) {
+    std::lock_guard<std::mutex> lock(opt->mutex);
+
     const int n = gf->n_nodes;
 
     // the node infos point into this copy, as the unfusing below overwrites gf->nodes

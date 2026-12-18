@@ -10,21 +10,19 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <memory>
 #include <vector>
 
-static void optimize(ggml_cgraph * graph) {
-    // Keep one optimizer across the test graphs, including after their contexts are freed.
-    static const std::unique_ptr<ggml_graph_optimizer, decltype(&ggml_graph_optimizer_free)> reused(
-        ggml_graph_optimizer_init(), ggml_graph_optimizer_free);
+// Reuse the optimizer after freeing the previous graph's context.
+static ggml_graph_optimizer_t optimizer;
 
+static void optimize(ggml_cgraph * graph) {
     std::vector<ggml_tensor *> expected(graph->nodes, graph->nodes + graph->n_nodes);
     ggml_graph_optimizer_t fresh = ggml_graph_optimizer_init();
     ggml_graph_optimize(fresh, graph);
     ggml_graph_optimizer_free(fresh);
 
     std::swap_ranges(expected.begin(), expected.end(), graph->nodes);
-    ggml_graph_optimize(reused.get(), graph);
+    ggml_graph_optimize(optimizer, graph);
     GGML_ASSERT(std::equal(expected.begin(), expected.end(), graph->nodes));
 }
 
@@ -295,8 +293,10 @@ int main() {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
+    optimizer = ggml_graph_optimizer_init();
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
         (check_encoder_skips_weight_residual() ? 0 : 1);
 
+    ggml_graph_optimizer_free(optimizer);
     return failures == 0 ? 0 : 1;
 }
