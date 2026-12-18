@@ -273,13 +273,42 @@ static bool check_chained_pack_reader() {
     return report_reader("reader of a chained MUL_MAT+ADD sum", packed, after);
 }
 
+// The same weight feeds MUL and ADD. Keep each external input alive once,
+// through ADD, without reporting either intermediate as an input.
+static bool check_fusion_alloc_deps() {
+    ggml_context * ctx = graph_ctx();
+    ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_k);
+    ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_k);
+    ggml_tensor * n = ggml_rms_norm(ctx, x, norm_eps);
+    ggml_tensor * m = ggml_mul(ctx, n, w);
+    ggml_tensor * y = ggml_add(ctx, m, w);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+
+    struct dependencies {
+        std::vector<ggml_tensor *> inputs;
+        std::vector<ggml_tensor *> outputs;
+    } deps;
+    ggml_metal_fusion_add_alloc_deps(&deps, [](void * data, ggml_tensor * src, ggml_tensor * last) {
+        auto & d = *static_cast<dependencies *>(data);
+        d.inputs.push_back(src);
+        d.outputs.push_back(last);
+    }, graph);
+
+    const bool ok = deps.inputs == std::vector<ggml_tensor *>{ x, w } &&
+                    deps.outputs == std::vector<ggml_tensor *>{ y, y };
+    ggml_free(ctx);
+    std::printf("fusion allocation dependencies: %s\n", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     const std::vector<device_case> devices = {
         { "native simdgroup matrices",       true,  true },
         { "probed or no simdgroup matrices", false, true },
     };
     const int failures = run_pack_cases(devices) + (check_chained_pack_reader() ? 0 : 1) + run_row_independent_pack_cases() +
-        (check_encoder_skips_weight_residual() ? 0 : 1);
+        (check_encoder_skips_weight_residual() ? 0 : 1) + (check_fusion_alloc_deps() ? 0 : 1);
 
     return failures == 0 ? 0 : 1;
 }
